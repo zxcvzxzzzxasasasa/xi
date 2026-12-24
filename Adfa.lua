@@ -2,6 +2,7 @@
 -- A clean, client-side viewer for ReplicatedStorage.Datas.Animals.
 -- Search, sort, inspect and export animal data. RightShift toggles the window.
 -- Clipboard export is supported when the runtime exposes setclipboard/toclipboard.
+-- Seen animals are recorded between executions using executor readfile/writefile.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -12,6 +13,7 @@ assert(player, "Animal Atlas must run on the client.")
 local playerGui = player:WaitForChild("PlayerGui")
 
 local GUI_NAME = "AnimalAtlas"
+local HISTORY_FILE = "AnimalAtlas_SeenAnimals.txt"
 local SEARCH_DELAY = 0.12
 local RENDER_BATCH_SIZE = 35
 
@@ -639,10 +641,139 @@ Zibra Zubra Zibralini
 Zombie Tralala
 ]=]
 
+-- Legacy baseline: these remain hidden on the first run, while the saved
+-- history automatically picks up *all* animals seen after this point.
+-- The catalogue above no longer needs manual updates.
 local knownAnimals = {}
 for name in knownAnimalNames:gmatch("[^\r\n]+") do
     knownAnimals[normalize(name)] = true
 end
+
+-- The executor, not Roblox itself, provides readfile/writefile/isfile.
+-- Save a readable tab-separated key + display-name record per line.
+local savedRecords = {}
+local previouslySeenKeys = {}
+local previouslySeenNames = {}
+local canPersist = type(readfile) == "function" and type(writefile) == "function"
+local historyStatus = "FILE API MISSING"
+
+local function trackRecord(key, displayName)
+    local normalizedKey = normalize(key)
+    if normalizedKey == "" then
+        return
+    end
+    local normalizedName = normalize(displayName)
+    savedRecords[normalizedKey] = {
+        key = tostring(key),
+        name = normalizedName ~= "" and tostring(displayName) or tostring(key),
+    }
+end
+
+local function loadHistory()
+    if not canPersist then
+        warn("[Animal Atlas] Your executor needs readfile and writefile for automatic history.")
+        return
+    end
+
+    local fileExists
+    if type(isfile) == "function" then
+        local ok, exists = pcall(isfile, HISTORY_FILE)
+        if not ok then
+            canPersist = false
+            historyStatus = "FILE CHECK FAILED"
+            warn("[Animal Atlas] isfile failed:", exists)
+            return
+        end
+        fileExists = exists
+    end
+
+    if fileExists == false then
+        historyStatus = "HISTORY READY"
+        return
+    end
+
+    local ok, contents = pcall(readfile, HISTORY_FILE)
+    if not ok then
+        -- An absent file is expected on the first execution. Do not silently
+        -- overwrite an existing history file if it is unreadable.
+        local message = tostring(contents):lower()
+        local notFound = message:find("not found", 1, true)
+            or message:find("no such file", 1, true)
+            or message:find("does not exist", 1, true)
+        if fileExists ~= true and notFound then
+            historyStatus = "HISTORY READY"
+            return
+        end
+        canPersist = false
+        historyStatus = "HISTORY READ FAILED"
+        warn("[Animal Atlas] Could not read existing history:", contents)
+        return
+    end
+
+    if type(contents) ~= "string" then
+        canPersist = false
+        historyStatus = "HISTORY READ FAILED"
+        warn("[Animal Atlas] History contents are not text; will not overwrite.")
+        return
+    end
+
+    for line in contents:gmatch("[^\r\n]+") do
+        if line:sub(1, 1) ~= "#" then
+            local key, displayName = line:match("^(.-)\t(.*)$")
+            if not key then
+                -- Also accept plain one-name-per-line files.
+                key, displayName = line, line
+            end
+            if normalize(key) ~= "" then
+                trackRecord(key, displayName)
+                previouslySeenKeys[normalize(key)] = true
+                previouslySeenNames[normalize(displayName)] = true
+            end
+        end
+    end
+
+    historyStatus = "HISTORY LOADED"
+end
+
+local function saveHistory(currentEntries)
+    if not canPersist then
+        return
+    end
+
+    -- Merge with disk history: never discard animals from older executions.
+    for _, entry in ipairs(currentEntries) do
+        trackRecord(entry.key, entry.name)
+    end
+
+    local lines = {
+        "# Animal Atlas - previously seen animals",
+        "# Format: original key <TAB> display name",
+        "# Entries are saved when the module loads and hidden on the NEXT execution.",
+    }
+    local keys = {}
+    for key in pairs(savedRecords) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+        local entry = savedRecords[key]
+        local cleanKey = entry.key:gsub("[%c]", " ")
+        local cleanName = entry.name:gsub("[%c]", " ")
+        lines[#lines + 1] = cleanKey .. "\t" .. cleanName
+    end
+
+    local ok, reason = pcall(writefile, HISTORY_FILE, table.concat(lines, "\n") .. "\n")
+    if ok then
+        historyStatus = "AUTO-SAVED"
+    else
+        historyStatus = "SAVE FAILED"
+        warn("[Animal Atlas] Could not save " .. HISTORY_FILE .. ":", reason)
+    end
+end
+
+-- Snapshot the history ONCE when this script starts. New animals are saved
+-- immediately, but stay visible until the next execution (even on RELOAD).
+loadHistory()
 
 local specialExclusions = {
     ["noo my examen"] = true,
@@ -653,7 +784,9 @@ local function isKnownAnimal(key, displayName)
     local keyName = normalize(key)
     local prettyName = normalize(displayName)
 
-    if knownAnimals[keyName] or knownAnimals[prettyName] then
+    if knownAnimals[keyName] or knownAnimals[prettyName]
+        or previouslySeenKeys[keyName] or previouslySeenKeys[prettyName]
+        or previouslySeenNames[keyName] or previouslySeenNames[prettyName] then
         return true
     end
     if specialExclusions[keyName] or specialExclusions[prettyName] then
@@ -1227,8 +1360,8 @@ local function render()
     end
 
     local visible, excludedCount = currentSelection()
-    countLabel.Text = loadError or string.format("%d MATCHES   •   %d TOTAL   •   %d KNOWN",
-        #visible, #entries, excludedCount)
+    countLabel.Text = loadError or string.format("%d MATCHES   •   %d TOTAL   •   %d KNOWN   •   %s",
+        #visible, #entries, excludedCount, historyStatus)
     list.CanvasPosition = Vector2.new(0, 0)
 
     if #visible == 0 then
@@ -1298,6 +1431,9 @@ local function loadData()
             updated[#updated + 1] = makeEntry(key, data)
         end
     end
+    -- Persist after classification: entries discovered this run still show now,
+    -- while the next execution hides them using the saved history.
+    saveHistory(updated)
     entries = updated
     loadError = nil
     refreshButton.Text = "RELOAD"
